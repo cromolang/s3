@@ -299,8 +299,9 @@ public struct Client {
         ret found
     }
 
-    // Makes a bucket. A 'Failure' when it is there already, with the code
-    // "BucketAlreadyOwnedByYou" or "BucketAlreadyExists".
+    // Makes a bucket. When it is there already most stores answer a 'Failure' with
+    // the code "BucketAlreadyOwnedByYou", or "BucketAlreadyExists" for the one of
+    // another account; some, as Garage, take the request again and say nothing.
     public void createBucket(string bucket) const {
         http.Headers none
         list<u8> body

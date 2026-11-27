@@ -35,7 +35,7 @@ Nothing is asked to the store when the client is made. The methods are `const`: 
 ## Buckets
 
 - `buckets()` gives the `s3.Bucket` of the account, each with its `name` and when it was `created`.
-- `createBucket(name)`, `removeBucket(name)`, which wants it empty, and `bucketExists(name)`.
+- `createBucket(name)`, `removeBucket(name)`, which wants it empty, and `bucketExists(name)`. A bucket that is there already is a `Failure` for most stores; some take the request again.
 
 ## Objects
 
@@ -82,13 +82,13 @@ try {
 - An object read with `get` is whole in memory, as one written with `put`: `download`, `upload` and `getRange` are for the large ones.
 - The parts of a large file go one after the other, not several at once.
 - The requests have the timeouts of `std.http`: 30 seconds for each read and write, none for connecting.
-- The package signs with Signature Version 4, and its signatures are checked against the examples that AWS publishes. The whole client was tried against a store written for its tests, which checks every signature by itself; it was not tried against a real store yet, and it was not reviewed by others.
+- The package signs with Signature Version 4, and its signatures are checked against the examples that AWS publishes. The whole client was tried against Garage 1.0.1, and against a store written for its tests, which checks every signature by itself, on Windows and on Linux. It was not tried against AWS itself yet, and it was not reviewed by others.
 
 ## The versions
 
 | This package | Cromo |
 |---|---|
-| v0.1.0 | the version after 0.98.2, which has `std.xml` |
+| v0.1.0 | 0.99.0 or later |
 
 ## Developing it
 
@@ -103,7 +103,7 @@ cromo run testdata/check.cro     # the whole client, against a store in memory
 CROMO_TEST_S3="http://localhost:9000|us-east-1|accessKey|secretKey" cromo run testdata/check.cro
 ```
 
-It makes a bucket with a random name there, and removes it at the end.
+It makes a bucket with a random name there, and removes it at the end. The stores do not answer all the same: Garage takes a bucket made twice, and says `AccessDenied` where others say `SignatureDoesNotMatch`; the check takes both.
 
 ## License
 

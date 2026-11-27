@@ -383,7 +383,8 @@ i32 main() {
     }
     checks.check("the bucket is among the buckets, with its date", listed)
     string again = codeOf([store, bucket]() { store.createBucket(bucket) })
-    checks.check("a bucket made twice is refused: " + again, again == "409 BucketAlreadyOwnedByYou" || again == "409 BucketAlreadyExists")
+    // A store can also take it, as Garage and the first region of AWS do.
+    checks.check("a bucket made twice: " + again, again == "409 BucketAlreadyOwnedByYou" || again == "409 BucketAlreadyExists" || again == "none")
 
     // Objects.
     store.putText(bucket, "notes/today.txt", "hello, store")
@@ -478,7 +479,7 @@ i32 main() {
     s3.Client stranger = s3.connect(store.endpoint, store.region, store.accessKey, "another secret")
     stranger.virtualHost = store.virtualHost
     string refused = codeOf([stranger, bucket]() { stranger.get(bucket, "notes/today.txt") })
-    checks.check("a wrong secret is refused: " + refused, refused == "403 SignatureDoesNotMatch")
+    checks.check("a wrong secret is refused: " + refused, refused == "403 SignatureDoesNotMatch" || refused == "403 AccessDenied")
 
     // The end: everything removed.
     string full = codeOf([store, bucket]() { store.removeBucket(bucket) })
