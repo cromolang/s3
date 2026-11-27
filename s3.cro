@@ -1,0 +1,663 @@
+// A client of S3, the storage of objects of AWS, and of the stores that speak the same
+// protocol: MinIO, Cloudflare R2, Backblaze B2, Ceph, Garage, SeaweedFS. Buckets and
+// objects, files larger than the memory sent and taken in parts, and addresses that
+// let someone read or write one object for a while.
+//
+// '''
+// import s3
+//
+// s3.Client store = s3.connect("https://s3.example.com", "us-east-1", accessKey, secretKey)
+// store.putText("photos", "notes/today.txt", "hello")
+// println("{}", store.getText("photos", "notes/today.txt"))
+// store.upload("photos", "2026/trip.zip", "C:/data/trip.zip")
+// for (s3.Object each in store.list("photos", "2026/")) {
+//     println("{:>12} {}", each.size, each.key)
+// }
+// string link = store.presignGet("photos", "2026/trip.zip", 3600)   // good for an hour
+// '''
+
+// For who works on the package. The requests are signed with Signature Version 4 of
+// AWS, the only one of today; the answers are XML, read with std.xml. Nothing is of
+// the whole program: a Client has its keys and its connections, and its methods are
+// const, so the tasks of a server share one.
+import std.crypto
+import std.fs
+import std.http
+import std.time
+import std.xml
+
+// An answer of the store that says no: the status of HTTP, the code of S3, as
+// "NoSuchKey", "NoSuchBucket", "AccessDenied" or "BucketAlreadyOwnedByYou", and in
+// 'message()' what the store says. A failure of the network is an 'Error' of std.http.
+public struct Failure : Exception {
+    public i32 status   // as 404
+    public string code  // as "NoSuchKey"; "" when the store gives none
+    string text
+
+    string message() const {
+        ret text.copy()
+    }
+}
+
+// A bucket, as 'buckets' lists it.
+public struct Bucket {
+    public string name
+    public time.DateTime created
+}
+
+// An object of a bucket. 'list' fills the key, the size, the ETag and the date; 'info'
+// also the type and the metadata.
+public struct Object {
+    public string key                    // its name in the bucket: "2026/trip.zip"
+    public i64 size                      // in bytes
+    public string etag                   // what the store calls its content, without the quotes
+    public time.DateTime modified        // when it was written, in UTC
+    public string contentType            // "image/png"; from 'info'
+    public map<string, string> metadata  // the metadata given when it was written, the names in lower case; from 'info'
+}
+
+// What 'listFolder' gives: the objects right under a prefix, and the prefixes one
+// level below it, as the files and the folders of a folder.
+public struct Listing {
+    public list<Object> objects
+    public list<string> folders  // "2026/photos/": each ends with the /
+}
+
+// What an object is written with, for 'putWith' and 'uploadWith'.
+public struct Options {
+    public string contentType            // "image/png": what a browser is told; "" for none
+    public string cacheControl           // "max-age=3600": for how long it can be kept; "" for none
+    public map<string, string> metadata  // names and values of the program, kept with the object
+}
+
+// ---- Signature Version 4 ----
+
+string hex(list<u8> bytes) {
+    ret crypto.hex(bytes)
+}
+
+// A key of an object as the path of a URL: every byte that is not a letter, a digit,
+// '-', '_', '.', '~' or '/' as %XX.
+string encodePath(string key) {
+    list<string> parts
+    for (string part in key.split("/")) {
+        parts.add(http.escape(part))
+    }
+    ret join(parts, "/")
+}
+
+// The pairs of a query, name and value in turn, sorted by name and escaped, joined
+// as S3 signs them and as they are sent.
+string canonicalQuery(list<string> pairs) {
+    list<string> items
+    for (i64 i = 0; i + 1 < pairs.len(); i += 2) {
+        items.add(http.escape(pairs[i]) + "=" + http.escape(pairs[i + 1]))
+    }
+    sort(ref items)
+    ret join(items, "&")
+}
+
+// The key that signs the requests of a day in a region.
+list<u8> signingKey(string secretKey, string day, string region) {
+    list<u8> key = crypto.hmac(crypto.Hash.Sha256, ("AWS4" + secretKey).bytes(), day.bytes())
+    key = crypto.hmac(crypto.Hash.Sha256, key, region.bytes())
+    key = crypto.hmac(crypto.Hash.Sha256, key, "s3".bytes())
+    ret crypto.hmac(crypto.Hash.Sha256, key, "aws4_request".bytes())
+}
+
+// The signature of a request: `headers` are those that are signed, their names in
+// lower case and in order, `stamp` the time as 20260131T120000Z.
+string signature(string secretKey, string region, string method, string path, string query, list<http.Header> headers,
+    string payloadHash, string stamp) {
+    list<string> names
+    string canonical = method + "\n" + path + "\n" + query + "\n"
+    for (http.Header each in headers) {
+        canonical += each.name + ":" + each.value.trim() + "\n"
+        names.add(each.name.copy())
+    }
+    canonical += "\n" + join(names, ";") + "\n" + payloadHash
+    string day = stamp.slice(0, 8)
+    string toSign = "AWS4-HMAC-SHA256\n" + stamp + "\n" + day + "/" + region + "/s3/aws4_request\n" +
+        hex(crypto.sha256(canonical.bytes()))
+    ret hex(crypto.hmac(crypto.Hash.Sha256, signingKey(secretKey, day, region), toSign.bytes()))
+}
+
+string stampNow() {
+    ret time.utcNow().format("%Y%m%dT%H%M%SZ")
+}
+
+// The date of a header of HTTP, as "Wed, 21 Oct 2015 07:28:00 GMT", or of a listing,
+// as "2015-10-21T07:28:00.000Z"; the start of 1970 for a text that is neither.
+time.DateTime dateOf(string text) {
+    try {
+        if (text.contains(",")) {
+            ret time.parse(text, "%a, %d %b %Y %H:%M:%S GMT")
+        }
+        ret time.parseIso(text)
+    } catch (Exception e) {
+    }
+    time.DateTime none = time.parseIso("1970-01-01T00:00:00Z")
+    ret none
+}
+
+string unquoted(string etag) {
+    string text = etag.trim()
+    if (text.len() >= 2 && text[0] == '"' && text[text.len() - 1] == '"') {
+        ret text.slice(1, text.len() - 1)
+    }
+    ret text
+}
+
+// Where a request goes: the start of its URL, the host that is signed, and its path.
+struct Target {
+    string origin  // "https://bucket.s3.example.com"
+    string host    // "bucket.s3.example.com", with its port when the endpoint has one
+    string path    // "/key", or "/bucket/key"
+}
+
+// A connection to a store, made by 'connect' or 'aws'. Its methods are const: the
+// tasks of a server use the same client at once. It keeps its connections open for
+// the next requests. It can be moved, not copied.
+public struct Client {
+    public string endpoint      // "https://s3.example.com", "http://localhost:9000"
+    public string region        // "us-east-1": the one of the store, which is signed
+    public string accessKey     // the id of the key
+    public string secretKey     // its secret
+    public string sessionToken  // of the temporary keys, as those of STS; "" for the others
+    // true: the bucket is in the name of the host, "bucket.s3.example.com/key", as AWS
+    // wants; false: in the path, "s3.example.com/bucket/key", as the stores run by
+    // their users take.
+    public bool virtualHost
+    // The size of the parts in which 'upload' sends and 'download' takes a large
+    // file, 16 MiB at the start; S3 takes parts of at least 5 MiB and at most 10000
+    // of them, so 16 MiB are good up to 160 GB.
+    public i64 partSize = 16777216
+    http.Client connections
+
+    Target target(string bucket, string key) const {
+        string base = endpoint.copy()
+        for (base.endsWith("/")) {
+            base = base.slice(0, base.len() - 1)
+        }
+        i64 scheme = base.find("://")
+        if (scheme < 0) {
+            throw Error(format("the endpoint of S3 starts with http:// or https://, not as {}", endpoint))
+        }
+        string authority = base.slice(scheme + 3, base.len())
+        if (authority.len() == 0 || authority.contains("/")) {
+            throw Error(format("the endpoint of S3 is a host, with a port if it has one, and no path: not {}", endpoint))
+        }
+        Target to
+        if (virtualHost && bucket.len() > 0) {
+            to.host = bucket + "." + authority
+            to.path = "/" + encodePath(key)
+        } else {
+            to.host = authority
+            to.path = "/" + http.escape(bucket) + (key.len() > 0 ? "/" + encodePath(key) : "")
+        }
+        to.origin = base.slice(0, scheme + 3) + to.host
+        ret to
+    }
+
+    // Sends a signed request and gives its answer, whatever its status. `query` has
+    // names and values in turn, `extra` the headers to send besides those of the
+    // signature, which are signed too.
+    http.Response send(string method, string bucket, string key, list<string> query, http.Headers extra, list<u8> body) const {
+        if (accessKey.len() == 0 || secretKey.len() == 0) {
+            throw Error("the client of S3 has no keys: s3.connect and s3.aws take them")
+        }
+        Target to = target(bucket, key)
+        string stamp = stampNow()
+        string payloadHash = hex(crypto.sha256(body))
+        list<http.Header> signed
+        for (http.Header each in extra.items) {
+            http.Header lower
+            lower.name = each.name.lower()
+            lower.value = each.value.trim()
+            signed.add(move lower)
+        }
+        http.Header host
+        host.name = "host"
+        host.value = to.host.copy()
+        signed.add(move host)
+        http.Header hash
+        hash.name = "x-amz-content-sha256"
+        hash.value = payloadHash.copy()
+        signed.add(move hash)
+        http.Header date
+        date.name = "x-amz-date"
+        date.value = stamp.copy()
+        signed.add(move date)
+        if (sessionToken.len() > 0) {
+            http.Header token
+            token.name = "x-amz-security-token"
+            token.value = sessionToken.copy()
+            signed.add(move token)
+        }
+        sortBy(ref signed, [](http.Header a, http.Header b) bool { ret a.name < b.name })
+        string queryText = canonicalQuery(query)
+        list<string> names
+        for (http.Header each in signed) {
+            names.add(each.name.copy())
+        }
+        string authorization = "AWS4-HMAC-SHA256 Credential=" + accessKey + "/" + stamp.slice(0, 8) + "/" + region +
+            "/s3/aws4_request, SignedHeaders=" + join(names, ";") + ", Signature=" +
+            signature(secretKey, region, method, to.path, queryText, signed, payloadHash, stamp)
+
+        http.Request req = http.Request(method, to.origin + to.path + (queryText.len() > 0 ? "?" + queryText : ""))
+        for (http.Header each in signed) {
+            if (each.name != "host") {
+                req.headers.set(each.name, each.value)
+            }
+        }
+        req.headers.set("Authorization", authorization)
+        req.headers.set("Accept-Encoding", "identity")  // the bytes of an object as they are
+        req.body = body.copy()
+        ret connections.send(req)
+    }
+
+    // What the store answered, when it is not a yes.
+    Failure failure(http.Response res, string action) const {
+        Failure failed
+        failed.status = res.status
+        string said
+        try {
+            xml.Element error = xml.parse(res.text())
+            failed.code = error.textOf("Code")
+            said = error.textOf("Message")
+        } catch (Exception e) {
+        }
+        failed.text = format("cannot {}: the store answered {}{}", action, failed.code.len() > 0 ? failed.code :
+            format("the status {}", res.status), said.len() > 0 ? ": " + said : "")
+        ret failed
+    }
+
+    // The answer of a request that must be a yes.
+    http.Response done(string method, string bucket, string key, list<string> query, http.Headers extra, list<u8> body,
+        string action) const {
+        http.Response res = send(method, bucket, key, query, extra, body)
+        if (res.status < 200 || res.status >= 300) {
+            throw failure(res, action)
+        }
+        ret res
+    }
+
+    // ---- Buckets ----
+
+    // The buckets of the account, in the order of the store.
+    public list<Bucket> buckets() const {
+        http.Headers none
+        list<u8> empty
+        xml.Element root = xml.parse(done("GET", "", "", [], none, empty, "list the buckets").text())
+        list<Bucket> found
+        for (xml.Element each in root.child("Buckets").all("Bucket")) {
+            Bucket bucket
+            bucket.name = each.textOf("Name")
+            bucket.created = dateOf(each.textOf("CreationDate"))
+            found.add(move bucket)
+        }
+        ret found
+    }
+
+    // Makes a bucket. A 'Failure' when it is there already, with the code
+    // "BucketAlreadyOwnedByYou" or "BucketAlreadyExists".
+    public void createBucket(string bucket) const {
+        http.Headers none
+        list<u8> body
+        if (region != "us-east-1") {
+            xml.Element configuration = xml.element("CreateBucketConfiguration")
+            configuration.setAttribute("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/")
+            configuration.addText("LocationConstraint", region)
+            body = xml.encode(configuration).bytes()
+        }
+        done("PUT", bucket, "", [], none, body, format("create the bucket {}", bucket))
+    }
+
+    // Removes a bucket, which must be empty.
+    public void removeBucket(string bucket) const {
+        http.Headers none
+        list<u8> empty
+        done("DELETE", bucket, "", [], none, empty, format("remove the bucket {}", bucket))
+    }
+
+    // Whether the bucket is there and the keys can use it.
+    public bool bucketExists(string bucket) const {
+        http.Headers none
+        list<u8> empty
+        http.Response res = send("HEAD", bucket, "", [], none, empty)
+        if (res.status == 404) {
+            ret false
+        }
+        if (res.status < 200 || res.status >= 300) {
+            throw failure(res, format("look for the bucket {}", bucket))
+        }
+        ret true
+    }
+
+    // ---- Objects ----
+
+    http.Headers headersOf(Options options) const {
+        http.Headers headers
+        if (options.contentType.len() > 0) {
+            headers.set("Content-Type", options.contentType)
+        }
+        if (options.cacheControl.len() > 0) {
+            headers.set("Cache-Control", options.cacheControl)
+        }
+        for (string name, string value in options.metadata) {
+            headers.set("x-amz-meta-" + name.lower(), value)
+        }
+        ret headers
+    }
+
+    // Writes an object with the bytes, in place of the one with that key if there is
+    // one. For a file, and for more bytes than the memory holds, there is 'upload'.
+    public void put(string bucket, string key, list<u8> data) const {
+        Options none
+        putWith(bucket, key, data, none)
+    }
+
+    // Writes an object with a text.
+    public void putText(string bucket, string key, string text) const {
+        Options plain
+        plain.contentType = "text/plain; charset=utf-8"
+        putWith(bucket, key, text.bytes(), plain)
+    }
+
+    // Writes an object with the bytes, its type and its metadata.
+    public void putWith(string bucket, string key, list<u8> data, Options options) const {
+        done("PUT", bucket, key, [], headersOf(options), data, format("write {} in {}", key, bucket))
+    }
+
+    // The bytes of an object, whole in memory. A 'Failure' with the code "NoSuchKey"
+    // when it is not there. For a large one there are 'download' and 'getRange'.
+    public list<u8> get(string bucket, string key) const {
+        http.Headers none
+        list<u8> empty
+        ret done("GET", bucket, key, [], none, empty, format("read {} of {}", key, bucket)).body
+    }
+
+    // An object as text.
+    public string getText(string bucket, string key) const {
+        ret string(get(bucket, key))
+    }
+
+    // 'count' bytes of an object from the position 'from', or those that there are
+    // up to its end.
+    public list<u8> getRange(string bucket, string key, i64 from, i64 count) const {
+        list<u8> empty
+        if (count <= 0) {
+            ret empty
+        }
+        http.Headers range
+        range.set("Range", format("bytes={}-{}", from, from + count - 1))
+        ret done("GET", bucket, key, [], range, empty, format("read {} of {}", key, bucket)).body
+    }
+
+    Object described(string key, http.Response res) const {
+        Object found
+        found.key = key.copy()
+        found.etag = unquoted(res.headers.get("etag"))
+        found.contentType = res.headers.get("content-type")
+        found.modified = dateOf(res.headers.get("last-modified"))
+        try {
+            found.size = i64(res.headers.get("content-length"))
+        } catch (Exception e) {
+        }
+        for (http.Header each in res.headers.items) {
+            string name = each.name.lower()
+            if (name.startsWith("x-amz-meta-")) {
+                found.metadata[name.slice(11, name.len())] = each.value.copy()
+            }
+        }
+        ret found
+    }
+
+    // What the store knows of an object, without its bytes: its size, its date, its
+    // ETag, its type and its metadata. A 'Failure' with the status 404 when it is not
+    // there.
+    public Object info(string bucket, string key) const {
+        http.Headers none
+        list<u8> empty
+        ret described(key, done("HEAD", bucket, key, [], none, empty, format("look at {} of {}", key, bucket)))
+    }
+
+    // Whether the object is there.
+    public bool exists(string bucket, string key) const {
+        http.Headers none
+        list<u8> empty
+        http.Response res = send("HEAD", bucket, key, [], none, empty)
+        if (res.status == 404) {
+            ret false
+        }
+        if (res.status < 200 || res.status >= 300) {
+            throw failure(res, format("look for {} in {}", key, bucket))
+        }
+        ret true
+    }
+
+    // Removes an object. One that is not there is not an error, as for S3.
+    public void remove(string bucket, string key) const {
+        http.Headers none
+        list<u8> empty
+        done("DELETE", bucket, key, [], none, empty, format("remove {} from {}", key, bucket))
+    }
+
+    // Copies an object inside the store, also to another bucket, without its bytes
+    // passing through the program: up to 5 GB.
+    public void copyObject(string fromBucket, string fromKey, string toBucket, string toKey) const {
+        http.Headers source
+        source.set("x-amz-copy-source", "/" + http.escape(fromBucket) + "/" + encodePath(fromKey))
+        list<u8> empty
+        string action = format("copy {} of {} to {} of {}", fromKey, fromBucket, toKey, toBucket)
+        http.Response res = done("PUT", toBucket, toKey, [], source, empty, action)
+        if (res.text().contains("<Error>")) {  // a copy that fails after its headers
+            res.status = 500
+            throw failure(res, action)
+        }
+    }
+
+    // ---- Listing ----
+
+    // A page of a listing: up to 1000 objects, and where the next page starts.
+    Listing page(string bucket, string prefix, string delimiter, ref string token) const {
+        list<string> query = ["list-type", "2", "prefix", prefix]
+        if (delimiter.len() > 0) {
+            query.add("delimiter")
+            query.add(delimiter.copy())
+        }
+        if (token.len() > 0) {
+            query.add("continuation-token")
+            query.add(token.copy())
+        }
+        http.Headers none
+        list<u8> empty
+        xml.Element root = xml.parse(done("GET", bucket, "", query, none, empty, format("list {}", bucket)).text())
+        Listing found
+        for (xml.Element each in root.all("Contents")) {
+            Object object
+            object.key = each.textOf("Key")
+            object.etag = unquoted(each.textOf("ETag"))
+            object.modified = dateOf(each.textOf("LastModified"))
+            try {
+                object.size = i64(each.textOf("Size"))
+            } catch (Exception e) {
+            }
+            found.objects.add(move object)
+        }
+        for (xml.Element each in root.all("CommonPrefixes")) {
+            found.folders.add(each.textOf("Prefix"))
+        }
+        token = root.textOf("IsTruncated") == "true" ? root.textOf("NextContinuationToken") : ""
+        ret found
+    }
+
+    // All the objects of a bucket whose key starts with 'prefix', "" for all of
+    // them, in the order of their keys, with those of every level below: the store
+    // is asked a thousand at a time, as many times as it takes.
+    public list<Object> list(string bucket, string prefix) const {
+        list<Object> all
+        string token
+        for {
+            Listing some = page(bucket, prefix, "", ref token)
+            for (i64 i = 0; i < some.objects.len(); i++) {
+                all.add(some.objects[i].copy())
+            }
+            if (token.len() == 0) {
+                ret all
+            }
+        }
+    }
+
+    // What is right under a prefix, as the content of a folder: the objects whose key
+    // has no '/' after the prefix, and the prefixes of the others up to their next
+    // '/'. 'prefix' ends with '/', or is "" for the top of the bucket.
+    public Listing listFolder(string bucket, string prefix) const {
+        Listing all
+        string token
+        for {
+            Listing some = page(bucket, prefix, "/", ref token)
+            for (i64 i = 0; i < some.objects.len(); i++) {
+                all.objects.add(some.objects[i].copy())
+            }
+            for (string folder in some.folders) {
+                all.folders.add(folder.copy())
+            }
+            if (token.len() == 0) {
+                ret all
+            }
+        }
+    }
+
+    // ---- Files ----
+
+    // Sends a file to an object. One larger than 'partSize' goes in parts, read from
+    // the file one at a time, so a file larger than the memory is fine; if a part
+    // fails, what was sent is taken away from the store.
+    public void upload(string bucket, string key, string path) const {
+        Options none
+        uploadWith(bucket, key, path, none)
+    }
+
+    // Sends a file to an object, with its type and its metadata.
+    public void uploadWith(string bucket, string key, string path, Options options) const {
+        i64 size = fs.size(path)
+        i64 part = partSize < 5242880 ? 5242880 : partSize
+        if (size <= part) {
+            putWith(bucket, key, fs.readBytes(path), options)
+            ret
+        }
+        if ((size + part - 1) / part > 10000) {
+            throw Error(format("cannot send {}: it has more than 10000 parts of {} bytes; partSize makes them larger", path, part))
+        }
+        list<u8> empty
+        http.Headers none
+        string action = format("send {} to {} of {}", path, key, bucket)
+        xml.Element started = xml.parse(done("POST", bucket, key, ["uploads", ""], headersOf(options), empty, action).text())
+        string upload = started.textOf("UploadId")
+        if (upload.len() == 0) {
+            throw Error(format("cannot {}: the store gave no id of the upload", action))
+        }
+        try {
+            xml.Element parts = xml.element("CompleteMultipartUpload")
+            fs.File file = fs.File(path, fs.Mode.Read)
+            i64 number = 0
+            for (i64 sent = 0; sent < size; sent += part) {
+                number++
+                list<u8> data = file.read(part)
+                http.Response res = done("PUT", bucket, key, ["partNumber", format("{}", number), "uploadId", upload], none, data, action)
+                xml.Element entry = xml.element("Part")
+                entry.addText("PartNumber", format("{}", number))
+                entry.addText("ETag", res.headers.get("etag"))
+                parts.add(move entry)
+            }
+            http.Response ended = done("POST", bucket, key, ["uploadId", upload], none, xml.encode(parts).bytes(), action)
+            if (ended.text().contains("<Error>")) {
+                ended.status = 500
+                throw failure(ended, action)
+            }
+        } catch (Exception e) {
+            try {
+                send("DELETE", bucket, key, ["uploadId", upload], none, empty)  // the parts are not kept, nor paid
+            } catch (Exception ignored) {
+            }
+            throw Error(e.message())
+        }
+    }
+
+    // Takes an object into a file, in place of the one at 'path' if there is one,
+    // 'partSize' bytes at a time: an object larger than the memory is fine.
+    public void download(string bucket, string key, string path) const {
+        Object object = info(bucket, key)
+        i64 part = partSize < 1048576 ? 1048576 : partSize
+        fs.File file = fs.File(path, fs.Mode.Create)
+        for (i64 at = 0; at < object.size; at += part) {
+            i64 count = object.size - at < part ? object.size - at : part
+            list<u8> data = getRange(bucket, key, at, count)
+            if (data.len() != count) {
+                throw Error(format("cannot take {} of {}: the store gave {} bytes of {} at {}", key, bucket, data.len(), count, at))
+            }
+            file.write(data)
+        }
+    }
+
+    // ---- Addresses for others ----
+
+    string presign(string method, string bucket, string key, i64 seconds) const {
+        if (seconds < 1 || seconds > 604800) {
+            throw Error(format("an address of S3 holds from 1 second to 7 days, 604800 seconds, not {}", seconds))
+        }
+        Target to = target(bucket, key)
+        string stamp = stampNow()
+        list<string> query = ["X-Amz-Algorithm", "AWS4-HMAC-SHA256", "X-Amz-Credential",
+            accessKey + "/" + stamp.slice(0, 8) + "/" + region + "/s3/aws4_request", "X-Amz-Date", stamp, "X-Amz-Expires",
+            format("{}", seconds), "X-Amz-SignedHeaders", "host"]
+        if (sessionToken.len() > 0) {
+            query.add("X-Amz-Security-Token")
+            query.add(sessionToken.copy())
+        }
+        string queryText = canonicalQuery(query)
+        http.Header host
+        host.name = "host"
+        host.value = to.host.copy()
+        list<http.Header> signed
+        signed.add(move host)
+        ret to.origin + to.path + "?" + queryText + "&X-Amz-Signature=" +
+            signature(secretKey, region, method, to.path, queryText, signed, "UNSIGNED-PAYLOAD", stamp)
+    }
+
+    // An address that lets who has it read the object with a GET, without keys, for
+    // 'seconds' seconds from now, up to 7 days: a link to give to a browser. Nothing
+    // is asked to the store: an object that is not there is found out by who uses it.
+    public string presignGet(string bucket, string key, i64 seconds) const {
+        ret presign("GET", bucket, key, seconds)
+    }
+
+    // An address that lets who has it write the object with a PUT, without keys, for
+    // 'seconds' seconds from now: a browser sends a file straight to the store.
+    public string presignPut(string bucket, string key, i64 seconds) const {
+        ret presign("PUT", bucket, key, seconds)
+    }
+}
+
+// A client of a store at an address, as "https://s3.example.com" or
+// "http://localhost:9000", with the bucket in the path: MinIO, Ceph, Garage,
+// SeaweedFS, Backblaze B2, Cloudflare R2 with "auto" as its region. 'region' is the
+// one the store is set with, "us-east-1" when it says nothing.
+public Client connect(string endpoint, string region, string accessKey, string secretKey) {
+    Client client
+    client.endpoint = endpoint.copy()
+    client.region = region.copy()
+    client.accessKey = accessKey.copy()
+    client.secretKey = secretKey.copy()
+    client.connections.bodyLimit = 1099511627776  // an object is as large as the program asks
+    ret client
+}
+
+// A client of S3 of AWS in a region, as "eu-central-1", with the bucket in the name
+// of the host.
+public Client aws(string region, string accessKey, string secretKey) {
+    Client client = connect("https://s3." + region + ".amazonaws.com", region, accessKey, secretKey)
+    client.virtualHost = true
+    ret client
+}

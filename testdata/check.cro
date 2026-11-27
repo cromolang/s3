@@ -1,0 +1,497 @@
+// The whole client against a store: cromo run testdata/check.cro, from the folder of
+// the package. Without CROMO_TEST_S3 the store is the small one written below, which
+// checks the signature of every request by itself and keeps the objects in memory.
+// With CROMO_TEST_S3=endpoint|region|accessKey|secretKey it is a real one, as a MinIO,
+// a Garage or a bucket of AWS: the test makes a bucket with a random name there, and
+// removes it at the end. It prints a line for each part, and ends with 0 when all
+// are right.
+import s3
+import std.crypto
+import std.fs
+import std.http
+import std.os
+import std.thread
+import std.time
+import std.xml
+
+// ---- A store in memory ----
+
+struct Shelf {
+    list<string> buckets
+    map<string, list<u8>> objects  // "bucket/key"
+    map<string, string> types
+    map<string, string> metas    // "bucket/key": "name=value" lines
+    map<string, list<u8>> parts  // "upload/number"
+    i64 uploads
+}
+
+string accessKey() {
+    ret "check-access-key"
+}
+
+string secretKey() {
+    ret "check-secret-key/with+signs"
+}
+
+list<u8> hmac(list<u8> key, string text) {
+    ret crypto.hmac(crypto.Hash.Sha256, key, text.bytes())
+}
+
+// The signature that a request must have, written here again from the document of
+// AWS, apart from the one of the package.
+string expected(string method, string path, string query, string headerLines, string signedNames, string payloadHash, string stamp) {
+    string canonical = method + "\n" + path + "\n" + query + "\n" + headerLines + "\n" + signedNames + "\n" + payloadHash
+    string day = stamp.slice(0, 8)
+    string toSign = "AWS4-HMAC-SHA256\n" + stamp + "\n" + day + "/us-east-1/s3/aws4_request\n" + crypto.hex(crypto.sha256(canonical.bytes()))
+    list<u8> key = hmac(hmac(hmac(hmac(("AWS4" + secretKey()).bytes(), day), "us-east-1"), "s3"), "aws4_request")
+    ret crypto.hex(hmac(key, toSign))
+}
+
+// Whether the request is signed by the keys of the test.
+bool signed(http.Request req) {
+    string query = req.query.copy()
+    i64 presigned = query.find("&X-Amz-Signature=")
+    if (presigned >= 0) {
+        string stamp = req.queryValue("X-Amz-Date")
+        ret query.slice(presigned + 17, query.len()) == expected(req.method, req.path, query.slice(0, presigned),
+            "host:" + req.headers.get("host") + "\n", "host", "UNSIGNED-PAYLOAD", stamp)
+    }
+    string authorization = req.headers.get("authorization")
+    i64 names = authorization.find("SignedHeaders=")
+    i64 mark = authorization.find(", Signature=")
+    if (!authorization.startsWith("AWS4-HMAC-SHA256 Credential=" + accessKey() + "/") || names < 0 || mark < 0) {
+        ret false
+    }
+    string signedNames = authorization.slice(names + 14, mark)
+    string lines
+    for (string name in signedNames.split(";")) {
+        lines += name + ":" + req.headers.get(name).trim() + "\n"
+    }
+    string hash = req.headers.get("x-amz-content-sha256")
+    if (hash != crypto.hex(crypto.sha256(req.body))) {
+        ret false
+    }
+    ret authorization.slice(mark + 12, authorization.len()) == expected(req.method, req.path, req.query, lines, signedNames, hash,
+        req.headers.get("x-amz-date"))
+}
+
+void refuse(ref http.Response res, i32 status, string code, string message) {
+    res.status = status
+    xml.Element error = xml.element("Error")
+    error.addText("Code", code)
+    error.addText("Message", message)
+    res.writeBytes(xml.encode(error).bytes(), "application/xml")
+}
+
+void answer(ref http.Response res, xml.Element root) {
+    res.writeBytes(xml.encode(root).bytes(), "application/xml")
+}
+
+// A text without its %XX.
+string unescaped(string text) {
+    list<u8> bytes
+    for (i64 i = 0; i < text.len(); i++) {
+        if (text[i] == '%' && i + 2 < text.len()) {
+            bytes.add(crypto.fromHex(text.slice(i + 1, i + 3))[0])
+            i += 2
+        } else {
+            bytes.add(text[i])
+        }
+    }
+    ret string(bytes)
+}
+
+bool has(list<string> items, string item) {
+    for (string each in items) {
+        if (each == item) {
+            ret true
+        }
+    }
+    ret false
+}
+
+// A listing of two entries at a time, so that the client asks more than once.
+void listing(ref http.Request req, ref http.Response res, Shelf shelf, string bucket) {
+    string prefix = req.queryValue("prefix")
+    string delimiter = req.queryValue("delimiter")
+    list<string> keys
+    for (string name, list<u8> data in shelf.objects) {
+        if (name.startsWith(bucket + "/" + prefix)) {
+            keys.add(name.slice(bucket.len() + 1, name.len()))
+        }
+    }
+    sort(ref keys)
+    list<string> entries  // "O" and a key, or "P" and a prefix
+    for (string key in keys) {
+        i64 slash = delimiter.len() > 0 ? key.findFrom(delimiter, prefix.len()) : -1
+        string entry = slash >= 0 ? "P" + key.slice(0, slash + 1) : "O" + key
+        if (!has(entries, entry)) {
+            entries.add(entry)
+        }
+    }
+    i64 from = 0
+    if (req.queryValue("continuation-token").len() > 0) {
+        from = i64(req.queryValue("continuation-token"))
+    }
+    xml.Element root = xml.element("ListBucketResult")
+    root.addText("Name", bucket)
+    root.addText("Prefix", prefix)
+    i64 to = from + 2 < entries.len() ? from + 2 : entries.len()
+    for (i64 i = from; i < to; i++) {
+        string name = entries[i].slice(1, entries[i].len())
+        if (entries[i][0] == 'P') {
+            xml.Element common = xml.element("CommonPrefixes")
+            common.addText("Prefix", name)
+            root.add(move common)
+        } else {
+            xml.Element contents = xml.element("Contents")
+            contents.addText("Key", name)
+            contents.addText("LastModified", "2026-11-27T10:00:00.000Z")
+            contents.addText("ETag", "\"" + crypto.hex(crypto.md5(shelf.objects[bucket + "/" + name])) + "\"")
+            contents.addText("Size", format("{}", shelf.objects[bucket + "/" + name].len()))
+            root.add(move contents)
+        }
+    }
+    root.addText("IsTruncated", to < entries.len() ? "true" : "false")
+    if (to < entries.len()) {
+        root.addText("NextContinuationToken", format("{}", to))
+    }
+    answer(ref res, root)
+}
+
+void object(ref http.Request req, ref http.Response res, ref Shelf shelf, string bucket, string key) {
+    string name = bucket + "/" + key
+    string upload = req.queryValue("uploadId")
+    if (!has(shelf.buckets, bucket)) {
+        refuse(ref res, 404, "NoSuchBucket", "The specified bucket does not exist")
+    } else if (req.method == "POST" && req.query == "uploads=") {
+        shelf.uploads++
+        shelf.types[format("upload-{}", shelf.uploads)] = req.headers.get("content-type")
+        xml.Element started = xml.element("InitiateMultipartUploadResult")
+        started.addText("UploadId", format("upload-{}", shelf.uploads))
+        answer(ref res, started)
+    } else if (req.method == "PUT" && upload.len() > 0) {
+        if (req.body.len() < 5242880 && req.queryValue("partNumber") == "1") {
+            refuse(ref res, 400, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size")
+        } else {
+            shelf.parts[upload + "/" + req.queryValue("partNumber")] = req.body.copy()
+            res.headers.set("ETag", "\"part-" + req.queryValue("partNumber") + "\"")
+        }
+    } else if (req.method == "POST" && upload.len() > 0) {
+        list<u8> whole
+        for (xml.Element part in xml.parse(req.text()).all("Part")) {
+            string place = upload + "/" + part.textOf("PartNumber")
+            if (!shelf.parts.contains(place) || part.textOf("ETag") != "\"part-" + part.textOf("PartNumber") + "\"") {
+                refuse(ref res, 400, "InvalidPart", "One or more of the specified parts could not be found")
+                ret
+            }
+            for (u8 b in shelf.parts[place]) {
+                whole.add(b)
+            }
+            shelf.parts.remove(place)
+        }
+        shelf.objects[name] = move whole
+        shelf.types[name] = shelf.types[upload]
+        xml.Element ended = xml.element("CompleteMultipartUploadResult")
+        ended.addText("Key", key)
+        answer(ref res, ended)
+    } else if (req.method == "DELETE" && upload.len() > 0) {
+        res.status = 204
+    } else if (req.method == "PUT" && req.headers.has("x-amz-copy-source")) {
+        string source = req.headers.get("x-amz-copy-source")
+        string from = unescaped(source.slice(1, source.len()))
+        if (!shelf.objects.contains(from)) {
+            refuse(ref res, 404, "NoSuchKey", "The specified key does not exist.")
+        } else {
+            shelf.objects[name] = shelf.objects[from].copy()
+            shelf.types[name] = shelf.types.contains(from) ? shelf.types[from] : ""
+            answer(ref res, xml.element("CopyObjectResult"))
+        }
+    } else if (req.method == "PUT") {
+        shelf.objects[name] = req.body.copy()
+        shelf.types[name] = req.headers.get("content-type")
+        string metas
+        for (http.Header each in req.headers.items) {
+            if (each.name.lower().startsWith("x-amz-meta-")) {
+                metas += each.name.lower() + "=" + each.value + "\n"
+            }
+        }
+        shelf.metas[name] = metas
+        res.headers.set("ETag", "\"" + crypto.hex(crypto.md5(req.body)) + "\"")
+    } else if (req.method == "DELETE") {
+        shelf.objects.remove(name)
+        res.status = 204
+    } else if (!shelf.objects.contains(name)) {
+        refuse(ref res, 404, "NoSuchKey", "The specified key does not exist.")
+    } else {
+        list<u8> data = shelf.objects[name].copy()
+        string range = req.headers.get("range")
+        if (range.startsWith("bytes=")) {
+            list<string> ends = range.slice(6, range.len()).split("-")
+            i64 from = i64(ends[0])
+            i64 to = i64(ends[1]) + 1 < data.len() ? i64(ends[1]) + 1 : data.len()
+            list<u8> piece
+            for (i64 i = from; i < to; i++) {
+                piece.add(data[i])
+            }
+            data = move piece
+            res.status = 206
+        }
+        res.headers.set("ETag", "\"" + crypto.hex(crypto.md5(shelf.objects[name])) + "\"")
+        res.headers.set("Last-Modified", "Fri, 27 Nov 2026 10:00:00 GMT")
+        if (shelf.metas.contains(name)) {
+            for (string line in shelf.metas[name].split("\n")) {
+                i64 equals = line.find("=")
+                if (equals > 0) {
+                    res.headers.set(line.slice(0, equals), line.slice(equals + 1, line.len()))
+                }
+            }
+        }
+        res.writeBytes(data, shelf.types.contains(name) && shelf.types[name].len() > 0 ? shelf.types[name] : "binary/octet-stream")
+    }
+}
+
+void serve(http.Server server) {
+    thread.Mutex<Shelf> store
+    server.serve([store](ref http.Request req, ref http.Response res) {
+        if (!signed(req)) {
+            refuse(ref res, 403, "SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided.")
+            ret
+        }
+        store.lock([ref req, ref res](ref Shelf shelf) {
+            if (req.path == "/") {
+                xml.Element root = xml.element("ListAllMyBucketsResult")
+                xml.Element all = xml.element("Buckets")
+                for (string name in shelf.buckets) {
+                    xml.Element bucket = xml.element("Bucket")
+                    bucket.addText("Name", name)
+                    bucket.addText("CreationDate", "2026-11-27T09:00:00.000Z")
+                    all.add(move bucket)
+                }
+                root.add(move all)
+                answer(ref res, root)
+            } else if (req.matches("/{bucket}/{key...}")) {
+                object(ref req, ref res, ref shelf, req.param("bucket"), req.param("key"))
+            } else if (req.matches("/{bucket}")) {
+                string bucket = req.param("bucket")
+                bool known = has(shelf.buckets, bucket)
+                if (req.method == "PUT" && known) {
+                    refuse(ref res, 409, "BucketAlreadyOwnedByYou", "Your previous request to create the named bucket succeeded and you already own it.")
+                } else if (req.method == "PUT") {
+                    shelf.buckets.add(bucket)
+                } else if (!known) {
+                    refuse(ref res, 404, "NoSuchBucket", "The specified bucket does not exist")
+                } else if (req.method == "DELETE") {
+                    bool empty = true
+                    for (string name, list<u8> data in shelf.objects) {
+                        empty = empty && !name.startsWith(bucket + "/")
+                    }
+                    if (!empty) {
+                        refuse(ref res, 409, "BucketNotEmpty", "The bucket you tried to delete is not empty")
+                    } else {
+                        list<string> left
+                        for (string name in shelf.buckets) {
+                            if (name != bucket) {
+                                left.add(name)
+                            }
+                        }
+                        shelf.buckets = move left
+                        res.status = 204
+                    }
+                } else if (req.method == "GET") {
+                    listing(ref req, ref res, shelf, bucket)
+                }
+            } else {
+                refuse(ref res, 400, "InvalidRequest", "not understood")
+            }
+        })
+    })
+}
+
+// ---- The checks ----
+
+struct Checks {
+    i64 failed
+
+    void check(string what, bool right) {
+        println("{}  {}", right ? "ok  " : "FAIL", what)
+        if (!right) {
+            failed++
+        }
+    }
+}
+
+// A file of 11 MB and 7 bytes, each megabyte different.
+void writeBig(string path) {
+    list<u8> block = crypto.random(1048576)
+    fs.File file = fs.File(path, fs.Mode.Create)
+    for (i64 i = 0; i < 11; i++) {
+        block[0] = u8(i)
+        file.write(block)
+    }
+    file.write("the end".bytes())
+}
+
+// The code of the Failure of `work`, "none" without an exception, or the message of
+// another exception.
+string codeOf(func() work) {
+    try {
+        work()
+    } catch (s3.Failure e) {
+        ret format("{} {}", e.status, e.code)
+    } catch (Exception e) {
+        ret e.message()
+    }
+    ret "none"
+}
+
+string keysOf(list<s3.Object> objects) {
+    list<string> keys
+    for (s3.Object each in objects) {
+        keys.add(each.key.copy())
+    }
+    ret join(keys, " ")
+}
+
+i32 main() {
+    string real = os.env("CROMO_TEST_S3")
+    s3.Client store
+    bool fake = real.len() == 0
+    if (fake) {
+        http.Server server = http.listen("127.0.0.1", 0)
+        store = s3.connect(format("http://127.0.0.1:{}", server.port()), "us-east-1", accessKey(), secretKey())
+        thread.Thread running = thread.Thread([move server]() { serve(server) })
+        running.start()
+        running.detach()
+        println("a store in memory, on {}", store.endpoint)
+    } else {
+        list<string> parts = real.split("|")
+        store = s3.connect(parts[0], parts[1], parts[2], parts[3])
+        store.virtualHost = parts[0].contains("amazonaws.com")
+        println("the store at {}", store.endpoint)
+    }
+    Checks checks
+    string bucket = "cromo-check-" + crypto.hex(crypto.random(6))
+
+    // Buckets.
+    checks.check("no bucket yet", !store.bucketExists(bucket))
+    store.createBucket(bucket)
+    checks.check("the bucket is made", store.bucketExists(bucket))
+    bool listed = false
+    for (s3.Bucket each in store.buckets()) {
+        listed = listed || (each.name == bucket && each.created.year >= 2026)
+    }
+    checks.check("the bucket is among the buckets, with its date", listed)
+    string again = codeOf([store, bucket]() { store.createBucket(bucket) })
+    checks.check("a bucket made twice is refused: " + again, again == "409 BucketAlreadyOwnedByYou" || again == "409 BucketAlreadyExists")
+
+    // Objects.
+    store.putText(bucket, "notes/today.txt", "hello, store")
+    checks.check("a text written and read", store.getText(bucket, "notes/today.txt") == "hello, store")
+    list<u8> bytes = crypto.random(70000)
+    s3.Options options
+    options.contentType = "application/x-check"
+    options.cacheControl = "max-age=60"
+    options.metadata["owner"] = "anna"
+    options.metadata["Kind"] = "a test"
+    store.putWith(bucket, "data/a b+c è.bin", bytes, options)
+    checks.check("bytes written and read, with a key of spaces, signs and accents", store.get(bucket, "data/a b+c è.bin") == bytes)
+    s3.Object info = store.info(bucket, "data/a b+c è.bin")
+    checks.check("info: the size and the type", info.size == 70000 && info.contentType == "application/x-check")
+    checks.check("info: the metadata", info.metadata.contains("owner") && info.metadata["owner"] == "anna" && info.metadata.contains("kind") &&
+        info.metadata["kind"] == "a test")
+    checks.check("info: the date and the ETag", info.modified.year >= 2026 && info.etag.len() > 0 && !info.etag.contains("\""))
+    list<u8> middle = store.getRange(bucket, "data/a b+c è.bin", 1000, 500)
+    bool same = middle.len() == 500
+    for (i64 i = 0; same && i < 500; i++) {
+        same = middle[i] == bytes[1000 + i]
+    }
+    checks.check("a range of an object", same)
+    checks.check("a range past the end is what there is", store.getRange(bucket, "notes/today.txt", 7, 100).len() == 5)
+    checks.check("exists", store.exists(bucket, "notes/today.txt") && !store.exists(bucket, "notes/tomorrow.txt"))
+    string missing = codeOf([store, bucket]() { store.get(bucket, "notes/tomorrow.txt") })
+    checks.check("an object that is not there: " + missing, missing == "404 NoSuchKey")
+    string nowhere = codeOf([store]() { store.get("cromo-check-no-such-bucket", "a") })
+    checks.check("a bucket that is not there: " + nowhere, nowhere == "404 NoSuchBucket")
+    store.put(bucket, "empty", list<u8>())
+    checks.check("an empty object", store.exists(bucket, "empty") && store.get(bucket, "empty").len() == 0 && store.info(bucket, "empty").size == 0)
+
+    // A copy.
+    store.copyObject(bucket, "data/a b+c è.bin", bucket, "data/copy.bin")
+    checks.check("a copy inside the store", store.get(bucket, "data/copy.bin") == bytes)
+    string lost = codeOf([store, bucket]() { store.copyObject(bucket, "data/none", bucket, "data/x") })
+    checks.check("a copy of what is not there: " + lost, lost == "404 NoSuchKey")
+
+    // Listings, of more than a page for the store in memory.
+    for (string name in ["2026/a.txt", "2026/b.txt", "2026/photos/one.jpg", "2026/photos/two.jpg", "2026/videos/clip.mp4", "2027/c.txt"]) {
+        store.putText(bucket, name, name)
+    }
+    string all = keysOf(store.list(bucket, "2026/"))
+    checks.check("a listing of a prefix: " + all, all == "2026/a.txt 2026/b.txt 2026/photos/one.jpg 2026/photos/two.jpg 2026/videos/clip.mp4")
+    list<s3.Object> every = store.list(bucket, "")
+    checks.check(format("a listing of everything: {} objects", every.len()), every.len() == 10 && every[0].key == "2026/a.txt" &&
+        every[0].size == 10 && every[0].etag.len() > 0)
+    s3.Listing folder = store.listFolder(bucket, "2026/")
+    checks.check("a folder: " + keysOf(folder.objects) + " and " + join(folder.folders, " "), keysOf(folder.objects) == "2026/a.txt 2026/b.txt" &&
+        join(folder.folders, " ") == "2026/photos/ 2026/videos/")
+    s3.Listing top = store.listFolder(bucket, "")
+    checks.check("the top of the bucket: " + join(top.folders, " "), join(top.folders, " ") == "2026/ 2027/ data/ notes/" && keysOf(top.objects) == "empty")
+    checks.check("a prefix of nothing", store.list(bucket, "nothing/").len() == 0)
+
+    // A file in parts.
+    string folder2 = os.env(os.name() == "windows" ? "TEMP" : "TMPDIR")
+    if (folder2.len() == 0) {
+        folder2 = "/tmp"
+    }
+    string big = fs.joinPath(folder2, bucket + ".big")
+    string back = fs.joinPath(folder2, bucket + ".back")
+    writeBig(big)
+    s3.Options zip
+    zip.contentType = "application/zip"
+    time.Instant start = time.now()
+    store.partSize = 5242880
+    store.uploadWith(bucket, "big/file.zip", big, zip)
+    s3.Object sent = store.info(bucket, "big/file.zip")
+    checks.check(format("a file of 11 MB sent in three parts, in {} ms", start.elapsed().milliseconds()), sent.size == 11 * 1048576 + 7 &&
+        sent.contentType == "application/zip")
+    store.partSize = 4194304
+    store.download(bucket, "big/file.zip", back)
+    checks.check("and taken back in pieces, the same", fs.size(back) == fs.size(big) &&
+        crypto.sha256(fs.readBytes(back)) == crypto.sha256(fs.readBytes(big)))
+    store.partSize = 16777216
+    store.upload(bucket, "big/small.txt", big)
+    checks.check("a file that fits a part goes in one request", store.info(bucket, "big/small.txt").size == sent.size)
+    fs.removeAll(big)
+    fs.removeAll(back)
+
+    // Addresses for who has no keys.
+    string link = store.presignGet(bucket, "notes/today.txt", 60)
+    checks.check("an address to read, used without keys", http.get(link).text() == "hello, store")
+    http.Request sending = http.Request("PUT", store.presignPut(bucket, "notes/from a browser.txt", 60))
+    sending.write("sent with a PUT")
+    http.Response taken = http.send(sending)
+    checks.check(format("an address to write: the status {}", taken.status), taken.status == 200 &&
+        store.getText(bucket, "notes/from a browser.txt") == "sent with a PUT")
+    checks.check("an address changed is refused", http.get(link.replace("today", "other")).status == 403)
+
+    // Other keys.
+    s3.Client stranger = s3.connect(store.endpoint, store.region, store.accessKey, "another secret")
+    stranger.virtualHost = store.virtualHost
+    string refused = codeOf([stranger, bucket]() { stranger.get(bucket, "notes/today.txt") })
+    checks.check("a wrong secret is refused: " + refused, refused == "403 SignatureDoesNotMatch")
+
+    // The end: everything removed.
+    string full = codeOf([store, bucket]() { store.removeBucket(bucket) })
+    checks.check("a bucket with objects is not removed: " + full, full == "409 BucketNotEmpty")
+    for (s3.Object each in store.list(bucket, "")) {
+        store.remove(bucket, each.key)
+    }
+    store.remove(bucket, "notes/removed already")
+    checks.check("the objects removed", store.list(bucket, "").len() == 0)
+    store.removeBucket(bucket)
+    checks.check("the bucket removed", !store.bucketExists(bucket))
+
+    println("{}", checks.failed == 0 ? "all right" : format("{} wrong", checks.failed))
+    os.exit(checks.failed == 0 ? 0 : 1)
+    ret 0
+}
